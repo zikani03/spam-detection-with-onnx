@@ -10,7 +10,7 @@ import org.springframework.web.bind.annotation.RestController;
 import static org.springframework.http.ResponseEntity.ok;
 
 
-@RequestMapping("/api/spam/check")
+@RequestMapping("/api/v1/spam/check")
 @RestController
 public class SpamCheckerController {
     private final SpamDetectionService spamDetectionService;

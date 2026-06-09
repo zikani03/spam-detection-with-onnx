@@ -1,4 +1,4 @@
-package me.zikani.labs.ml.spamdetector9000;
+package me.zikani.labs.ml;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
