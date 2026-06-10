@@ -24,7 +24,7 @@ public class GlinnerService implements GlinnerEntityExtractionService {
     private final HuggingFaceTokenizer tokenizer;
     private final OrtEnvironment env;
     private final OrtSession session;
-    private final List<String> labels = Arrays.asList("person", "company", "city", "date");
+    private final List<String> labels = Arrays.asList("person", "company", "organization", "city", "date");
 
     private static final int MAX_WIDTH = 8;
     private static final float THRESHOLD = 0.5f;
