@@ -2,7 +2,6 @@ package me.zikani.labs.ml.glinner;
 
 import ai.djl.huggingface.tokenizers.Encoding;
 import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer;
-import ai.djl.huggingface.tokenizers.jni.CharSpan;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtException;
@@ -10,13 +9,14 @@ import ai.onnxruntime.OrtSession;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.nio.LongBuffer;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class GlinnerService implements GlinnerEntityExtractionService {
@@ -24,33 +24,30 @@ public class GlinnerService implements GlinnerEntityExtractionService {
     private final HuggingFaceTokenizer tokenizer;
     private final OrtEnvironment env;
     private final OrtSession session;
-    private final List<String> labels = Arrays.asList("person", "company", "product", "location");
+    private final List<String> labels = Arrays.asList("person", "company", "city", "date");
 
-    public GlinnerService(
-            /*
-            @Value("${model.path:-./models/glinner/model.onnx}") String modelPath,
-            @Value("${tokenizer.path:-./models/glinner/tokenizer.json}") String tokenizerPath
-             */
-            ) throws IOException, OrtException {
-        String modelPath = "./models/glinner/model.onnx";
-        String tokenizerPath = "./models/glinner/tokenizer.json";
-        this.env = OrtEnvironment.getEnvironment();
-        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        options.setInterOpNumThreads(2);
+    private static final int MAX_WIDTH = 8;
+    private static final float THRESHOLD = 0.5f;
 
-        this.tokenizer = HuggingFaceTokenizer.builder()
-                .optPadding(true)
-                .optTruncation(true)
-                .optTokenizerPath(Paths.get(tokenizerPath))
-                .build();
+    // Word Splitter Pattern mirroring GLiNER2's WORD_RE python regex exactly
+    private static final Pattern WORD_RE = Pattern.compile(
+            "(?:https?://[^\\s]+|www\\.[^\\s]+)" +
+                    "|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}" +
+                    "|@[a-zA-Z0-9_]+" +
+                    "|\\w+(?:[-_]\\w+)*" +
+                    "|\\S"
+    );
 
-        // Fixed: Use the variables initialized above instead of recreating local duplicates
-        this.session = env.createSession(modelPath, options);
-    }
+    public static class WordItem {
+        public String text;
+        public int start;
+        public int end;
 
-    @Override
-    public GlinnerResponse extractEntities(Request request, String[] strings) {
-        return new GlinnerResponse(runInference(request.content()));
+        public WordItem(String text, int start, int end) {
+            this.text = text;
+            this.start = start;
+            this.end = end;
+        }
     }
 
     public static class Entity {
@@ -74,156 +71,195 @@ public class GlinnerService implements GlinnerEntityExtractionService {
         }
     }
 
+    public GlinnerService() throws IOException, OrtException {
+        String modelPath = "./models/glinner/model.onnx";
+        String tokenizerPath = "./models/glinner/tokenizer.json";
+
+        this.env = OrtEnvironment.getEnvironment();
+        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
+        options.setInterOpNumThreads(2);
+
+        // DJL Tokenizer builder initialization
+        this.tokenizer = HuggingFaceTokenizer.builder()
+                .optPadding(false)
+                .optTruncation(false)
+                .optTokenizerPath(Paths.get(tokenizerPath))
+                .build();
+
+        this.session = env.createSession(modelPath, options);
+    }
+
+    @Override
+    public GlinnerResponse extractEntities(Request request, String[] strings) {
+        return new GlinnerResponse(runInference(request.content()));
+    }
+
+    private List<WordItem> splitWords(String text) {
+        List<WordItem> words = new ArrayList<>();
+        Matcher matcher = WORD_RE.matcher(text);
+        while (matcher.find()) {
+            words.add(new WordItem(matcher.group().toLowerCase(), matcher.start(), matcher.end()));
+        }
+        return words;
+    }
+
     public List<Entity> runInference(String text) {
         try {
-            StringBuilder promptBuilder = new StringBuilder();
-            for (String label : labels) {
-                promptBuilder.append("<<").append(label).append(">> ");
-            }
-            String fullInputText = promptBuilder.toString() + text;
+            List<WordItem> words = splitWords(text);
 
-            Encoding encoding = tokenizer.encode(fullInputText);
+            // 1. Build structural schema tokens prefix
+            List<String> schemaTokens = new ArrayList<>(Arrays.asList("(", "[P]", "entities", "("));
+            for (String label : labels) {
+                schemaTokens.add("[E]");
+                schemaTokens.addAll(Arrays.asList(label.split("\\s+")));
+            }
+            schemaTokens.add(")");
+            schemaTokens.add(")");
+
+            // 2. Build pre-tokenized full sequence array
+            List<String> fullSequence = new ArrayList<>(schemaTokens);
+            fullSequence.add("[SEP_TEXT]");
+            for (WordItem w : words) {
+                fullSequence.add(w.text);
+            }
+
+            // Convert to explicit array format for HuggingFace pretokenized encoder
+            String[] sequenceArray = fullSequence.toArray(new String[0]);
+
+            // Encode using pretokenization options
+            Encoding encoding = tokenizer.encode(sequenceArray);
             long[] inputIds = encoding.getIds();
             long[] attentionMask = encoding.getAttentionMask();
+            long[] wordIds = encoding.getWordIds(); // token positions mapped back to sequence indexes
 
+            int numSchemaWords = schemaTokens.size() + 1; // Includes [SEP_TEXT]
             long sequenceLength = inputIds.length;
+
             long[] batchShape = new long[]{1, sequenceLength};
-            long[] lengthShape = new long[]{1, 1};
 
-            long[] textLengthsArr = new long[]{ sequenceLength };
+            // 3. Build text_positions: Find the first token index for each text word
+            int numWords = words.size();
+            long[] textPositionsArr = new long[numWords];
+            for (int wordIdx = 0; wordIdx < numWords; wordIdx++) {
+                int targetFullWordIdx = numSchemaWords + wordIdx;
+                int firstToken = -1;
+                for (int tokPos = 0; tokPos < wordIds.length; tokPos++) {
+                    if (wordIds[tokPos] == targetFullWordIdx) {
+                        firstToken = tokPos;
+                        break;
+                    }
+                }
+                textPositionsArr[wordIdx] = firstToken;
+            }
 
-            long[] wordsMaskArr = new long[(int) sequenceLength];
-            Arrays.fill(wordsMaskArr, 1L);
-
-            // --- DYNAMIC SPAN GENERATION ---
-            int maxSpanLength = 12; // GLiNER architecture standard default window limit
-            List<int[]> validSpans = new ArrayList<>();
-
-            for (int i = 0; i < sequenceLength; i++) {
-                for (int j = i; j < Math.min(sequenceLength, i + maxSpanLength); j++) {
-                    validSpans.add(new int[]{i, j});
+            // 4. Build schema_positions: Identify positions for [P] and [E] elements
+            List<Long> schemaPosList = new ArrayList<>();
+            for (int i = 0; i < schemaTokens.size(); i++) {
+                String tok = schemaTokens.get(i);
+                if (tok.equals("[P]") || tok.equals("[E]")) {
+                    for (int tokPos = 0; tokPos < wordIds.length; tokPos++) {
+                        if (wordIds[tokPos] == i) {
+                            schemaPosList.add((long) tokPos);
+                            break;
+                        }
+                    }
                 }
             }
-
-            int numSpans = validSpans.size();
-
-            // Flattened flat arrays for ONNX bindings
-            long[] spanIdxArr = new long[numSpans * 2];
-            //boolean[] spanMaskArr = new boolean[numSpans]; // GLiNER expects explicit TYPE_BOOL
-
-            for (int k = 0; k < numSpans; k++) {
-                int[] span = validSpans.get(k);
-                spanIdxArr[k * 2] = span[0];
-                spanIdxArr[k * 2 + 1] = span[1];
-                //spanMaskArr[k] = true; // All generated spans inside these boundaries are true
+            long[] schemaPositionsArr = new long[schemaPosList.size()];
+            for (int i = 0; i < schemaPosList.size(); i++) {
+                schemaPositionsArr[i] = schemaPosList.get(i);
             }
 
-            long[] spanIdxShape = new long[]{1, numSpans, 2};
-            long[] spanMaskShape = new long[]{1, numSpans};
+            // 5. Build span_idx array matching [1, numWords * MAX_WIDTH, 2]
+            int totalSpansCount = numWords * MAX_WIDTH;
+            long[] spanIdxArr = new long[totalSpansCount * 2];
+            int spanCounter = 0;
 
-            boolean[][] spanMaskArr = new boolean[1][numSpans];
+            for (int start = 0; start < numWords; start++) {
+                for (int width = 1; width <= MAX_WIDTH; width++) {
+                    int end = start + width;
+                    if (end <= numWords) {
+                        spanIdxArr[spanCounter * 2] = start;
+                        spanIdxArr[spanCounter * 2 + 1] = end - 1;
+                    } else {
+                        // Padding out boundaries
+                        spanIdxArr[spanCounter * 2] = 0;
+                        spanIdxArr[spanCounter * 2 + 1] = 0;
+                    }
+                    spanCounter++;
+                }
+            }
+            long[] spanIdxShape = new long[]{1, totalSpansCount, 2};
 
-// 2. Fill the inner array with true values
-            Arrays.fill(spanMaskArr[0], true);
-
-            // Manage all allocations safely inside the resource block
+            // Instantiate ONNX Tensors matching requirements
             try (OnnxTensor inputIdsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(inputIds), batchShape);
                  OnnxTensor attentionMaskTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(attentionMask), batchShape);
-                 OnnxTensor textLengthsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(textLengthsArr), lengthShape);
-                 OnnxTensor wordsMaskTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(wordsMaskArr), batchShape);
-                 OnnxTensor spanIdxTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(spanIdxArr), spanIdxShape);
-                 OnnxTensor spanMaskTensor = OnnxTensor.createTensor(env, spanMaskArr)) {
+                 OnnxTensor textPositionsTensor = OnnxTensor.createTensor(env, textPositionsArr);
+                 OnnxTensor schemaPositionsTensor = OnnxTensor.createTensor(env, schemaPositionsArr);
+                 OnnxTensor spanIdxTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(spanIdxArr), spanIdxShape)) {
 
                 Map<String, OnnxTensor> inputs = new HashMap<>();
                 inputs.put("input_ids", inputIdsTensor);
                 inputs.put("attention_mask", attentionMaskTensor);
-                inputs.put("text_lengths", textLengthsTensor);
-                inputs.put("words_mask", wordsMaskTensor);
-                inputs.put("span_idx", spanIdxTensor);    // Added span_idx
-                inputs.put("span_mask", spanMaskTensor);  // Added span_mask
+                inputs.put("text_positions", textPositionsTensor);
+                inputs.put("schema_positions", schemaPositionsTensor);
+                inputs.put("span_idx", spanIdxTensor);
 
                 try (OrtSession.Result results = session.run(inputs)) {
-                    // NOTE: Depending on your specific model, logits output dimension layout shifts
-                    // from standard token arrays to multi-dimensional matrices like float[][][] or float[][][][]
-                    // matching your span length dimensions.
-                    float[][][] logits = (float[][][]) results.get(0).getValue();
-                    return postProcess(logits, encoding, text, labels, 0.4f);
+                    // Extract the 4D matrix score structure: [1][num_fields][num_words][max_width]
+                    float[][][][] spanScores = (float[][][][]) results.get(0).getValue();
+                    return decodeEntities(spanScores, words, labels, text);
                 }
             }
         } catch (OrtException e) {
-            throw new RuntimeException("Inference failed", e);
+            throw new RuntimeException("GLiNER2 Inference failed", e);
         }
     }
 
-    private static List<Entity> postProcess(float[][][] logits, Encoding encoding, String originalText, List<String> labels, float threshold) {
+    private List<Entity> decodeEntities(float[][][][] spanScores, List<WordItem> words, List<String> labels, String text) {
         List<Entity> entities = new ArrayList<>();
+        float[][][] scores = spanScores[0]; // drop batch dimension -> [num_fields][num_words][max_width]
 
-        int seqLen = logits[0].length;
-        int numClasses = logits[0][0].length;
+        int numFields = scores.length;
+        int numWords = scores[0].length;
+        int maxWidthDimensions = scores[0][0].length;
 
-        // In DJL 0.36.0, this retrieves the exact bounding spans for the tokens
-        CharSpan[] charSpans = encoding.getCharTokenSpans();
+        for (int fieldIdx = 0; fieldIdx < numFields; fieldIdx++) {
+            String label = labels.get(fieldIdx);
 
-        for (int i = 0; i < seqLen; i++) {
-            // Skip tokens that don't map to characters (like padding or some special tokens)
-            if (charSpans[i] == null) {
-                continue;
-            }
+            for (int start = 0; start < numWords; start++) {
+                for (int widthIdx = 0; widthIdx < maxWidthDimensions; widthIdx++) {
+                    float score = scores[fieldIdx][start][widthIdx];
 
-            int maxClassIdx = -1;
-            float maxScore = -Float.MAX_VALUE;
+                    if (score >= THRESHOLD) {
+                        int end = start + widthIdx; // inclusive index calculation
+                        if (end >= words.size()) {
+                            continue;
+                        }
 
-            for (int j = 0; j < numClasses; j++) {
-                float score = sigmoid(logits[0][i][j]);
-                if (score > maxScore) {
-                    maxScore = score;
-                    maxClassIdx = j;
-                }
-            }
+                        int charStart = words.get(start).start;
+                        int charEnd = words.get(end).end;
 
-            if (maxClassIdx > 0 && maxClassIdx <= labels.size() && maxScore >= threshold) {
-                String targetLabel = labels.get(maxClassIdx - 1);
-
-                // Extract values using the CharSpan API getters
-                int charStart = charSpans[i].getStart();
-                int charEnd = charSpans[i].getEnd();
-
-                if (charStart < originalText.length() && charEnd <= originalText.length() && charStart < charEnd) {
-                    String entityText = originalText.substring(charStart, charEnd);
-                    entities.add(new Entity(entityText, targetLabel, charStart, charEnd, maxScore));
+                        if (charStart < text.length() && charEnd <= text.length() && charStart < charEnd) {
+                            String entityText = text.substring(charStart, charEnd);
+                            entities.add(new Entity(entityText, label, charStart, charEnd, score));
+                        }
+                    }
                 }
             }
         }
 
-        return mergeSpans(entities);
-    }
-
-    private static float sigmoid(float x) {
-        return (float) (1.0 / (1.0 + Math.exp(-x)));
-    }
-
-    private static List<Entity> mergeSpans(List<Entity> tokens) {
-        if (tokens.isEmpty()) return tokens;
-
-        List<Entity> merged = new ArrayList<>();
-        Entity current = tokens.get(0);
-
-        for (int i = 1; i < tokens.size(); i++) {
-            Entity next = tokens.get(i);
-            if (next.start <= current.end + 1 && next.label.equals(current.label)) {
-                current.end = next.end;
-                current.text += " " + next.text;
-                current.score = Math.max(current.score, next.score);
-            } else {
-                merged.add(current);
-                current = next;
+        // Sort entities by character position sequence
+        entities.sort((e1, e2) -> {
+            if (e1.start != e2.start) {
+                return Integer.compare(e1.start, e2.start);
             }
-        }
-        merged.add(current);
-        return merged;
+            return Integer.compare(e1.end, e2.end);
+        });
+
+        return entities;
     }
 
-    // Properly clean up resources when Spring shuts down the application context
     @PreDestroy
     public void cleanUp() {
         try {
