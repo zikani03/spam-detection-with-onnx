@@ -24,7 +24,7 @@ public class GlinnerService implements GlinnerEntityExtractionService {
     private final HuggingFaceTokenizer tokenizer;
     private final OrtEnvironment env;
     private final OrtSession session;
-    private final List<String> labels = Arrays.asList("person", "company", "organization", "city", "date");
+    public static final List<String> DEFAULT_SUPPORTED_LABELS = Arrays.asList("person", "company", "organization", "city", "date", "product", "location");
 
     private static final int MAX_WIDTH = 8;
     private static final float THRESHOLD = 0.5f;
@@ -90,8 +90,8 @@ public class GlinnerService implements GlinnerEntityExtractionService {
     }
 
     @Override
-    public GlinnerResponse extractEntities(Request request, String[] strings) {
-        return new GlinnerResponse(runInference(request.content()));
+    public GlinnerResponse extractEntities(Request request, Set<String> labels) {
+        return new GlinnerResponse(runInference(request.content(), labels.stream().toList()));
     }
 
     private List<WordItem> splitWords(String text) {
@@ -103,7 +103,7 @@ public class GlinnerService implements GlinnerEntityExtractionService {
         return words;
     }
 
-    public List<Entity> runInference(String text) {
+    public List<Entity> runInference(String text, List<String> labels) {
         try {
             List<WordItem> words = splitWords(text);
 
